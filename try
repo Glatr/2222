@@ -405,7 +405,7 @@ do
     local KEY_SYSTEM_ENABLED = true
     local HASH_SALT = "normalhub:key:v1:"
     local FOUNDER_SALT = "normalhub:founder:v1:"
-    local DEFAULT_KEY_HASH = "550636b3ea0f00c8331ed84a02ea333833a007fddbded06caaa0519182a7a94f" -- offline fallback key (hash only)
+    local DEFAULT_KEY_HASH = "4261308b03b9a3abc0cbfab0fdfb131bc47c2ab1139fa6d1efde041f005eb929" -- offline fallback key (hash only)
     local FOUNDER_HASH = "50133ec5f6048c14b29d9665819db107f89c585a928ccd90ca4c5a7df976c949" -- founder password hash
     local KEY_HASH_FILE = "normalhub_keyhash.txt" -- founder-saved key hash (this device only)
     local REMEMBER_KEY = false                   -- member keys are NOT saved: asked again after every Roblox restart
