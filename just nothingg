@@ -17,7 +17,7 @@
 --
 -- Change MANUAL_BALANCE to a number if you ever want a fixed value while testing.
 
-local MANUAL_BALANCE = 500 -- e.g. 150; nil means fetch from Roblox
+local MANUAL_BALANCE = 480 -- e.g. 150; nil means fetch from Roblox
 
 local function getBridge()
     local ok, env = pcall(function() return getgenv() end)
