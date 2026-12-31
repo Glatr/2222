@@ -1,0 +1,426 @@
+// Claim cooldown server for the Free 20 Robux menu (Cloudflare Workers + KV).
+// Players can only READ the cooldown and send a "I pressed Claim" request.
+// Only you (the owner) start a cooldown / add people, with a secret key.
+//
+// Setup (once):
+//   1. Cloudflare dashboard -> Workers & Pages -> KV -> create a namespace, e.g. "claims".
+//   2. Create a Worker, paste this file, then Settings -> Bindings -> add a KV
+//      namespace binding named exactly CLAIMS that points to that namespace.
+//   3. Settings -> Variables and Secrets -> add a Secret named ADMIN_KEY with a long
+//      random value that only you know (never put it in the hub script).
+//   4. Deploy, copy the Worker URL (for example https://claims.yourname.workers.dev)
+//      and paste it into CLAIM_API_URL in the hub script, without a trailing slash.
+//
+// YOUR PANEL (owner only, auto-refreshing every 5 seconds):
+//   https://YOUR-WORKER/admin/panel
+//   Open it once, type your ADMIN_KEY (kept only in your own browser), keep the tab open.
+//   Every time somebody presses Claim -> "HELL YEAA" in the hub, a row appears with
+//   their avatar, username and display name, plus a sound / browser notification.
+//   The "Confirm sent" button on a row starts that person's 3 day cooldown and puts
+//   them in "Show Last Claimed".
+//
+// By hand (same as before), after you sent someone their 20 Robux:
+//   https://YOUR-WORKER/admin/add?key=YOUR_ADMIN_KEY&user=RobloxUsername
+// (or &uid=123456 instead of &user=). Added by mistake:
+//   https://YOUR-WORKER/admin/remove?key=YOUR_ADMIN_KEY&user=RobloxUsername
+//
+// The server clock decides everything, so the player's PC clock and files do not matter.
+// Note: Cloudflare KV is eventually consistent, a change can take up to ~60 s to show
+// up from a different location. Claim requests are NOT proof: anyone can post any
+// UserId, so check the video on Discord before you press "Confirm sent".
+
+const COOLDOWN_SECONDS = 3 * 24 * 60 * 60;
+const ROBUX_AMOUNT = 20; // shown as "+20 Robux" in the widget
+const FEED_MAX = 50; // claim requests kept for the panel
+const REQUEST_GAP_SECONDS = 60; // same account can post a request once per minute (KV minimum TTL)
+
+const json = (body, status = 200) =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json", "cache-control": "no-store" },
+  });
+
+const validUid = (value) => /^\d{1,15}$/.test(String(value)) && Number(value) > 0;
+
+function safeEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+// The key may come as a header (the panel) or as ?key= (links typed in a browser).
+function isAdmin(request, url, env) {
+  if (!env.ADMIN_KEY) return false;
+  const key = request.headers.get("x-admin-key") || url.searchParams.get("key") || "";
+  return safeEqual(key, env.ADMIN_KEY);
+}
+
+function safeImage(value) {
+  try {
+    const u = new URL(String(value));
+    return u.protocol === "https:" && u.hostname.endsWith(".rbxcdn.com") ? u.href : "";
+  } catch (e) {
+    return "";
+  }
+}
+
+async function avatarFor(uid) {
+  try {
+    const res = await fetch(
+      `https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=${uid}&size=150x150&format=Png&isCircular=false`
+    );
+    if (!res.ok) return "";
+    const data = await res.json();
+    return safeImage(data && data.data && data.data[0] && data.data[0].imageUrl);
+  } catch (e) {
+    return "";
+  }
+}
+
+// Username -> { uid, username, display } through Roblox's public API.
+async function resolveUser(params) {
+  const uidParam = params.get("uid");
+  const nameParam = (params.get("user") || "").trim();
+  let uid = null;
+  if (uidParam) {
+    if (!validUid(uidParam)) return null;
+    uid = Number(uidParam);
+  } else if (nameParam) {
+    const res = await fetch("https://users.roblox.com/v1/usernames/users", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ usernames: [nameParam], excludeBannedUsers: false }),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (!data.data || !data.data[0]) return null;
+    uid = data.data[0].id;
+  } else {
+    return null;
+  }
+  const res = await fetch(`https://users.roblox.com/v1/users/${uid}`);
+  if (!res.ok) return null;
+  const info = await res.json();
+  return { uid, username: String(info.name || ""), display: String(info.displayName || "") };
+}
+
+// Owner panel page. It contains no data and no secrets; the key is typed by you and
+// stays in your browser (localStorage). Every value from the server is shown with
+// textContent, never innerHTML.
+const PANEL_HTML = String.raw`<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Claim panel</title>
+<style>
+  :root { color-scheme: dark; --bg:#1b0f17; --card:#2a1822; --line:#4a2a3d; --text:#ffeaf4; --muted:#c79bb4; --accent:#ff8fc1; --ok:#7be0a0; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.4 system-ui, sans-serif; }
+  header { display:flex; flex-wrap:wrap; gap:10px; align-items:center; padding:14px 16px; border-bottom:1px solid var(--line); position:sticky; top:0; background:var(--bg); }
+  h1 { font-size:17px; margin:0 auto 0 0; color:var(--accent); }
+  button { background:var(--card); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:6px 10px; cursor:pointer; font:inherit; }
+  button:hover { border-color:var(--accent); }
+  #state { color:var(--muted); font-size:12px; }
+  #last { margin:14px 16px 0; padding:10px 12px; border:1px solid var(--line); border-radius:10px; color:var(--muted); }
+  #list { padding:14px 16px 40px; display:grid; gap:10px; max-width:760px; }
+  .row { display:flex; gap:12px; align-items:center; background:var(--card); border:1px solid var(--line); border-radius:12px; padding:10px 12px; }
+  .row.fresh { border-color:var(--accent); }
+  .row img, .row .noimg { width:44px; height:44px; border-radius:50%; background:#3a2231; flex:none; }
+  .who { min-width:0; flex:1; }
+  .who b, .who small { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .who small { color:var(--muted); }
+  .badge { color:var(--ok); font-size:12px; white-space:nowrap; }
+  .empty { color:var(--muted); padding:20px 0; }
+</style></head>
+<body>
+<header>
+  <h1>Claim panel</h1>
+  <span id="state">starting...</span>
+  <button id="notif" type="button">Enable notifications</button>
+  <button id="keybtn" type="button">Change key</button>
+</header>
+<div id="last"></div>
+<main id="list"></main>
+<script>
+(function () {
+  var KEY_NAME = "claimPanelKey";
+  var key = "";
+  try { key = localStorage.getItem(KEY_NAME) || ""; } catch (e) {}
+  var seen = null;
+  var baseTitle = document.title;
+  var unread = 0;
+
+  var stateEl = document.getElementById("state");
+  var listEl = document.getElementById("list");
+  var lastEl = document.getElementById("last");
+
+  function askKey() {
+    var k = prompt("Admin key (stays only in this browser)");
+    key = (k || "").trim();
+    try { localStorage.setItem(KEY_NAME, key); } catch (e) {}
+  }
+
+  function ago(sec) {
+    var d = Math.max(0, Math.floor(Date.now() / 1000) - sec);
+    if (d < 60) return d + "s ago";
+    if (d < 3600) return Math.floor(d / 60) + " min ago";
+    if (d < 86400) return Math.floor(d / 3600) + " h ago";
+    return Math.floor(d / 86400) + " d ago";
+  }
+
+  function safeImg(src) {
+    try {
+      var u = new URL(String(src));
+      return u.protocol === "https:" && u.hostname.slice(-10) === ".rbxcdn.com" ? u.href : "";
+    } catch (e) { return ""; }
+  }
+
+  function beep() {
+    try {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      var ctx = new AC();
+      var osc = ctx.createOscillator();
+      var gain = ctx.createGain();
+      osc.connect(gain); gain.connect(ctx.destination);
+      osc.frequency.value = 880; gain.gain.value = 0.1;
+      osc.start(); osc.stop(ctx.currentTime + 0.25);
+    } catch (e) {}
+  }
+
+  function announce(entry) {
+    beep();
+    unread += 1;
+    document.title = "(" + unread + ") " + baseTitle;
+    try {
+      if (window.Notification && Notification.permission === "granted") {
+        new Notification("Claim pressed", { body: entry.display + " (@" + entry.username + ")" });
+      }
+    } catch (e) {}
+  }
+
+  function render(data) {
+    var feed = data.feed || [];
+    var ids = feed.map(function (e) { return e.uid + ":" + e.at; });
+    var fresh = {};
+    if (seen === null) {
+      seen = {};
+    } else {
+      feed.forEach(function (e, i) {
+        if (!seen[ids[i]]) { fresh[ids[i]] = true; announce(e); }
+      });
+    }
+    ids.forEach(function (id) { seen[id] = true; });
+
+    lastEl.textContent = "";
+    var last = data.last;
+    lastEl.textContent = last
+      ? "Last confirmed (shown in Show Last Claimed): " + last.display + " (@" + last.username + ") +" + last.amount + ", " + ago(last.at)
+      : "Last confirmed: nobody yet";
+
+    listEl.textContent = "";
+    if (!feed.length) {
+      var empty = document.createElement("div");
+      empty.className = "empty";
+      empty.textContent = "No claim requests yet. This page checks again every 5 seconds.";
+      listEl.appendChild(empty);
+      return;
+    }
+    feed.forEach(function (e, i) {
+      var row = document.createElement("div");
+      row.className = "row" + (fresh[ids[i]] ? " fresh" : "");
+      var img = safeImg(e.avatar);
+      var pic;
+      if (img) { pic = document.createElement("img"); pic.src = img; pic.alt = ""; }
+      else { pic = document.createElement("div"); pic.className = "noimg"; }
+      var who = document.createElement("div");
+      who.className = "who";
+      var name = document.createElement("b");
+      name.textContent = e.display + " (@" + e.username + ")";
+      var meta = document.createElement("small");
+      meta.textContent = "UserId " + e.uid + "  |  pressed Claim " + ago(e.at);
+      who.appendChild(name); who.appendChild(meta);
+      row.appendChild(pic); row.appendChild(who);
+      if (e.confirmedAt) {
+        var badge = document.createElement("span");
+        badge.className = "badge";
+        badge.textContent = "cooldown started " + ago(e.confirmedAt);
+        row.appendChild(badge);
+      } else {
+        var btn = document.createElement("button");
+        btn.type = "button";
+        btn.textContent = "Confirm sent";
+        btn.addEventListener("click", function () {
+          if (!confirm("Start the 3 day cooldown for " + e.username + " and show them as last claimed?")) return;
+          fetch("/admin/add?uid=" + encodeURIComponent(e.uid), { headers: { "x-admin-key": key }, cache: "no-store" })
+            .then(function (r) { return r.json(); })
+            .then(function (res) { if (!res.ok) alert("Failed: " + (res.error || "unknown")); poll(); })
+            .catch(function () { alert("Request failed"); });
+        });
+        row.appendChild(btn);
+      }
+      listEl.appendChild(row);
+    });
+  }
+
+  function poll() {
+    if (!key) { stateEl.textContent = "no key set"; return; }
+    fetch("/admin/feed", { headers: { "x-admin-key": key }, cache: "no-store" })
+      .then(function (r) {
+        if (r.status === 403) { key = ""; try { localStorage.removeItem(KEY_NAME); } catch (e) {} throw new Error("wrong key"); }
+        return r.json();
+      })
+      .then(function (data) {
+        if (!data || !data.ok) throw new Error("bad answer");
+        render(data);
+        stateEl.textContent = "updated " + new Date().toLocaleTimeString();
+      })
+      .catch(function (err) { stateEl.textContent = "error: " + err.message; });
+  }
+
+  document.getElementById("keybtn").addEventListener("click", function () { askKey(); poll(); });
+  document.getElementById("notif").addEventListener("click", function () {
+    beep();
+    try { if (window.Notification) Notification.requestPermission(); } catch (e) {}
+  });
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) { unread = 0; document.title = baseTitle; poll(); }
+  });
+
+  if (!key) askKey();
+  poll();
+  setInterval(poll, 5000);
+})();
+</script>
+</body></html>`;
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const now = Math.floor(Date.now() / 1000);
+
+    // ---- player side ----
+    if (request.method === "GET" && url.pathname === "/status") {
+      const uid = url.searchParams.get("uid");
+      if (!validUid(uid)) return json({ ok: false, error: "bad uid" }, 400);
+      const record = await env.CLAIMS.get(`uid:${uid}`, "json");
+      return json({
+        ok: true,
+        now,
+        claimedAt: record ? record.claimedAt : null,
+        cooldown: COOLDOWN_SECONDS,
+      });
+    }
+
+    // Last person the OWNER confirmed (this is what "Show Last Claimed" shows).
+    if (request.method === "GET" && url.pathname === "/last") {
+      const last = await env.CLAIMS.get("last", "json");
+      return json({ ok: true, now, last: last || null });
+    }
+
+    // The player pressed Claim -> HELL YEAA. Only logs a row for the owner panel,
+    // it never starts a cooldown. Name and avatar come from Roblox, not from the player.
+    if (request.method === "POST" && url.pathname === "/claim-request") {
+      const raw = await request.text();
+      if (raw.length > 2048) return json({ ok: false, error: "too large" }, 413);
+      let body;
+      try {
+        body = JSON.parse(raw);
+      } catch (e) {
+        return json({ ok: false, error: "bad json" }, 400);
+      }
+      if (!body || !validUid(body.uid)) return json({ ok: false, error: "bad uid" }, 400);
+      const uid = Number(body.uid);
+
+      const record = await env.CLAIMS.get(`uid:${uid}`, "json");
+      if (record && record.claimedAt && record.claimedAt + COOLDOWN_SECONDS > now) {
+        return json({ ok: false, error: "cooldown", now, claimedAt: record.claimedAt, cooldown: COOLDOWN_SECONDS });
+      }
+      if (await env.CLAIMS.get(`req:${uid}`)) {
+        return json({ ok: true, now, already: true });
+      }
+
+      let user = null;
+      try {
+        user = await resolveUser(new URLSearchParams({ uid: String(uid) }));
+      } catch (e) {
+        user = null;
+      }
+      if (!user) return json({ ok: false, error: "user lookup failed" }, 502);
+
+      await env.CLAIMS.put(`req:${uid}`, "1", { expirationTtl: REQUEST_GAP_SECONDS });
+      const avatar = await avatarFor(uid);
+      const feed = (await env.CLAIMS.get("feed", "json")) || [];
+      feed.unshift({ uid, username: user.username, display: user.display, avatar, at: now, confirmedAt: null });
+      await env.CLAIMS.put("feed", JSON.stringify(feed.slice(0, FEED_MAX)));
+      return json({ ok: true, now, queued: true });
+    }
+
+    // ---- owner side ----
+    if (request.method === "GET" && url.pathname === "/admin/panel") {
+      return new Response(PANEL_HTML, {
+        headers: {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+          "content-security-policy":
+            "default-src 'none'; img-src https://*.rbxcdn.com; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'",
+        },
+      });
+    }
+
+    if (request.method === "GET" && url.pathname === "/admin/feed") {
+      if (!isAdmin(request, url, env)) return json({ ok: false, error: "forbidden" }, 403);
+      const feed = (await env.CLAIMS.get("feed", "json")) || [];
+      const last = await env.CLAIMS.get("last", "json");
+      return json({ ok: true, now, feed, last: last || null });
+    }
+
+    if (url.pathname === "/admin/add" || url.pathname === "/admin/remove") {
+      if (!isAdmin(request, url, env)) return json({ ok: false, error: "forbidden" }, 403);
+      let user = null;
+      try {
+        user = await resolveUser(url.searchParams);
+      } catch (e) {
+        user = null;
+      }
+      if (!user) return json({ ok: false, error: "user not found" }, 404);
+      const key = `uid:${user.uid}`;
+
+      if (url.pathname === "/admin/remove") {
+        await env.CLAIMS.delete(key);
+        const last = await env.CLAIMS.get("last", "json");
+        if (last && last.uid === user.uid) await env.CLAIMS.delete("last");
+        return json({ ok: true, removed: user });
+      }
+
+      const record = await env.CLAIMS.get(key, "json");
+      await env.CLAIMS.put(
+        key,
+        JSON.stringify({
+          claimedAt: now,
+          username: user.username,
+          display: user.display,
+          count: (record && record.count ? record.count : 0) + 1,
+        })
+      );
+      await env.CLAIMS.put(
+        "last",
+        JSON.stringify({
+          uid: user.uid,
+          username: user.username,
+          display: user.display,
+          amount: ROBUX_AMOUNT,
+          at: now,
+        })
+      );
+      const feed = await env.CLAIMS.get("feed", "json");
+      if (feed) {
+        const marked = feed.map((e) => (e.uid === user.uid && !e.confirmedAt ? { ...e, confirmedAt: now } : e));
+        await env.CLAIMS.put("feed", JSON.stringify(marked));
+      }
+      return json({ ok: true, added: user, cooldownEndsAt: now + COOLDOWN_SECONDS });
+    }
+
+    return json({ ok: false, error: "not found" }, 404);
+  },
+};
