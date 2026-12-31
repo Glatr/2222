@@ -16,7 +16,7 @@
 //   Open it once, type your ADMIN_KEY (kept only in your own browser), keep the tab open.
 //   Every time somebody presses Claim -> "HELL YEAA" in the hub, a row appears with
 //   their avatar, username and display name, plus a sound / browser notification.
-//   The "Confirm sent" button on a row starts that person's 3 day cooldown and puts
+//   The "Confirm sent" button on a row starts that person's 6 day cooldown and puts
 //   them in "Show Last Claimed".
 //
 // By hand (same as before), after you sent someone their 20 Robux:
@@ -29,7 +29,7 @@
 // up from a different location. Claim requests are NOT proof: anyone can post any
 // UserId, so check the video on Discord before you press "Confirm sent".
 
-const COOLDOWN_SECONDS = 3 * 24 * 60 * 60;
+const COOLDOWN_SECONDS = 6 * 24 * 60 * 60;
 const ROBUX_AMOUNT = 20; // shown as "+20 Robux" in the widget
 const FEED_MAX = 50; // claim requests kept for the panel
 const REQUEST_GAP_SECONDS = 60; // same account can post a request once per minute (KV minimum TTL)
@@ -251,7 +251,7 @@ const PANEL_HTML = String.raw`<!doctype html>
         btn.type = "button";
         btn.textContent = "Confirm sent";
         btn.addEventListener("click", function () {
-          if (!confirm("Start the 3 day cooldown for " + e.username + " and show them as last claimed?")) return;
+          if (!confirm("Start the 6 day cooldown for " + e.username + " and show them as last claimed?")) return;
           fetch("/admin/add?uid=" + encodeURIComponent(e.uid), { headers: { "x-admin-key": key }, cache: "no-store" })
             .then(function (r) { return r.json(); })
             .then(function (res) { if (!res.ok) alert("Failed: " + (res.error || "unknown")); poll(); })
