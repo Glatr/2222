@@ -1,0 +1,123 @@
+// Claim cooldown server for the Free 20 Robux menu (Cloudflare Workers + KV).
+// Players can only READ from it. Only you (the owner) add people, with a secret key.
+//
+// Setup (once):
+//   1. Cloudflare dashboard -> Workers & Pages -> KV -> create a namespace, e.g. "claims".
+//   2. Create a Worker, paste this file, then Settings -> Bindings -> add a KV
+//      namespace binding named exactly CLAIMS that points to that namespace.
+//   3. Settings -> Variables and Secrets -> add a Secret named ADMIN_KEY with a long
+//      random value that only you know (never put it in the hub script).
+//   4. Deploy, copy the Worker URL (for example https://claims.yourname.workers.dev)
+//      and paste it into CLAIM_API_URL in the hub script, without a trailing slash.
+//
+// After you sent someone their 20 Robux, open this in your browser:
+//   https://YOUR-WORKER/admin/add?key=YOUR_ADMIN_KEY&user=RobloxUsername
+// (or &uid=123456 instead of &user=). That starts their 3 day cooldown and shows
+// them in "Last Robux received". Added by mistake:
+//   https://YOUR-WORKER/admin/remove?key=YOUR_ADMIN_KEY&user=RobloxUsername
+//
+// The server clock decides everything, so the player's PC clock and files do not matter.
+
+const COOLDOWN_SECONDS = 3 * 24 * 60 * 60;
+const ROBUX_AMOUNT = 20; // shown as "+20 Robux" in the widget
+
+const json = (body, status = 200) =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+
+const validUid = (value) => /^\d{1,15}$/.test(String(value)) && Number(value) > 0;
+
+// Username -> { uid, username, display } through Roblox's public API.
+async function resolveUser(params) {
+  const uidParam = params.get("uid");
+  const nameParam = (params.get("user") || "").trim();
+  let uid = null;
+  if (uidParam) {
+    if (!validUid(uidParam)) return null;
+    uid = Number(uidParam);
+  } else if (nameParam) {
+    const res = await fetch("https://users.roblox.com/v1/usernames/users", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ usernames: [nameParam], excludeBannedUsers: false }),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (!data.data || !data.data[0]) return null;
+    uid = data.data[0].id;
+  } else {
+    return null;
+  }
+  const res = await fetch(`https://users.roblox.com/v1/users/${uid}`);
+  if (!res.ok) return null;
+  const info = await res.json();
+  return { uid, username: String(info.name || ""), display: String(info.displayName || "") };
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const now = Math.floor(Date.now() / 1000);
+
+    // ---- player side: read only ----
+    if (request.method === "GET" && url.pathname === "/status") {
+      const uid = url.searchParams.get("uid");
+      if (!validUid(uid)) return json({ ok: false, error: "bad uid" }, 400);
+      const record = await env.CLAIMS.get(`uid:${uid}`, "json");
+      return json({
+        ok: true,
+        now,
+        claimedAt: record ? record.claimedAt : null,
+        cooldown: COOLDOWN_SECONDS,
+      });
+    }
+
+    if (request.method === "GET" && url.pathname === "/last") {
+      const last = await env.CLAIMS.get("last", "json");
+      return json({ ok: true, now, last: last || null });
+    }
+
+    // ---- owner side ----
+    if (url.pathname === "/admin/add" || url.pathname === "/admin/remove") {
+      if (!env.ADMIN_KEY || url.searchParams.get("key") !== env.ADMIN_KEY) {
+        return json({ ok: false, error: "forbidden" }, 403);
+      }
+      const user = await resolveUser(url.searchParams);
+      if (!user) return json({ ok: false, error: "user not found" }, 404);
+      const key = `uid:${user.uid}`;
+
+      if (url.pathname === "/admin/remove") {
+        await env.CLAIMS.delete(key);
+        const last = await env.CLAIMS.get("last", "json");
+        if (last && last.uid === user.uid) await env.CLAIMS.delete("last");
+        return json({ ok: true, removed: user });
+      }
+
+      const record = await env.CLAIMS.get(key, "json");
+      await env.CLAIMS.put(
+        key,
+        JSON.stringify({
+          claimedAt: now,
+          username: user.username,
+          display: user.display,
+          count: (record && record.count ? record.count : 0) + 1,
+        })
+      );
+      await env.CLAIMS.put(
+        "last",
+        JSON.stringify({
+          uid: user.uid,
+          username: user.username,
+          display: user.display,
+          amount: ROBUX_AMOUNT,
+          at: now,
+        })
+      );
+      return json({ ok: true, added: user, cooldownEndsAt: now + COOLDOWN_SECONDS });
+    }
+
+    return json({ ok: false, error: "not found" }, 404);
+  },
+};
