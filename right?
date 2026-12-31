@@ -30,6 +30,7 @@
 // UserId, so check the video on Discord before you press "Confirm sent".
 
 const COOLDOWN_SECONDS = 6 * 24 * 60 * 60;
+const RECENT_MAX = 5; // people listed by "Last Claimed" > Extend
 const ROBUX_AMOUNT = 20; // shown as "+20 Robux" in the widget
 const FEED_MAX = 50; // claim requests kept for the panel
 const REQUEST_GAP_SECONDS = 60; // same account can post a request once per minute (KV minimum TTL)
@@ -315,7 +316,24 @@ export default {
     // Last person the OWNER confirmed (this is what "Show Last Claimed" shows).
     if (request.method === "GET" && url.pathname === "/last") {
       const last = await env.CLAIMS.get("last", "json");
-      return json({ ok: true, now, last: last || null });
+      let recent = (await env.CLAIMS.get("recent", "json")) || [];
+      // One-time backfill: people confirmed before the "recent" list existed are still in the claim feed.
+      if (!(await env.CLAIMS.get("recent_seeded"))) {
+        const feed = (await env.CLAIMS.get("feed", "json")) || [];
+        const byUid = new Map();
+        for (const e of recent) if (e && e.uid) byUid.set(e.uid, e);
+        for (const e of feed) {
+          if (!e || !e.confirmedAt || !e.uid) continue;
+          const old = byUid.get(e.uid);
+          if (old && old.at >= e.confirmedAt) continue;
+          if (!old && !(await env.CLAIMS.get(`uid:${e.uid}`))) continue; // removed by the owner
+          byUid.set(e.uid, { uid: e.uid, username: e.username, display: e.display, amount: ROBUX_AMOUNT, at: e.confirmedAt });
+        }
+        recent = [...byUid.values()].sort((a, b) => b.at - a.at).slice(0, RECENT_MAX);
+        await env.CLAIMS.put("recent", JSON.stringify(recent));
+        await env.CLAIMS.put("recent_seeded", "1");
+      }
+      return json({ ok: true, now, last: last || null, recent });
     }
 
     // The player pressed Claim -> HELL YEAA. Only logs a row for the owner panel,
@@ -388,6 +406,8 @@ export default {
 
       if (url.pathname === "/admin/remove") {
         await env.CLAIMS.delete(key);
+        const recentLeft = ((await env.CLAIMS.get("recent", "json")) || []).filter((e) => e && e.uid !== user.uid);
+        await env.CLAIMS.put("recent", JSON.stringify(recentLeft));
         const last = await env.CLAIMS.get("last", "json");
         if (last && last.uid === user.uid) await env.CLAIMS.delete("last");
         return json({ ok: true, removed: user });
@@ -413,6 +433,9 @@ export default {
           at: now,
         })
       );
+      const recentOld = ((await env.CLAIMS.get("recent", "json")) || []).filter((e) => e && e.uid !== user.uid);
+      recentOld.unshift({ uid: user.uid, username: user.username, display: user.display, amount: ROBUX_AMOUNT, at: now });
+      await env.CLAIMS.put("recent", JSON.stringify(recentOld.slice(0, RECENT_MAX)));
       const feed = await env.CLAIMS.get("feed", "json");
       if (feed) {
         const marked = feed.map((e) => (e.uid === user.uid && !e.confirmedAt ? { ...e, confirmedAt: now } : e));
